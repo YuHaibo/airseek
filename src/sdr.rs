@@ -12,6 +12,7 @@ use std::f32::consts::PI;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -57,9 +58,54 @@ pub trait SdrStream: Send {
     }
 }
 
-pub fn open_source(kind: &SourceKind) -> io::Result<Box<dyn SdrStream>> {
+// One USB owner for the entire foreground session. The page joins the previous
+// consumer before starting another. A consumer gets a duplicate socket, never
+// ownership of the process or a second USB connection.
+#[derive(Default, Clone)]
+pub struct UsbRadio(Arc<Mutex<Option<RtlTcpStream>>>);
+
+impl UsbRadio {
+    pub fn close(&self) {
+        let owner = self.0.lock().unwrap().take();
+        drop(owner);
+    }
+
+    pub fn receive(&self, rate: u32, center: u32, gain: Option<u32>) -> io::Result<RtlTcpStream> {
+        let mut slot = self.0.lock().unwrap();
+        let mut owner = match slot.take() {
+            Some(stream) => stream,
+            None => RtlTcpStream::spawn_local()?,
+        };
+        owner.send_cmd(CMD_SET_SAMPLE_RATE, rate)?;
+        owner.set_freq(center)?;
+        owner.set_gain(gain)?;
+        // Discard the old consumer's queue and the USB transfer straddling
+        // the retune. Preserve the I/Q byte boundary even on short TCP reads.
+        thread::sleep(Duration::from_millis(75));
+        owner.drain_pending()?;
+        owner.flush_after_tune(262_144)?;
+        let reader = RtlTcpStream {
+            child: None,
+            stream: owner.stream.try_clone()?,
+            tuner: owner.tuner.clone(),
+        };
+        *slot = Some(owner);
+        Ok(reader)
+    }
+}
+
+pub fn open_source(
+    kind: &SourceKind,
+    radio: &UsbRadio,
+    freq: u32,
+    gain: Option<u32>,
+) -> io::Result<Box<dyn SdrStream>> {
     match kind {
-        SourceKind::UsbRtlSdr => Ok(Box::new(RtlTcpStream::spawn_local()?)),
+        SourceKind::UsbRtlSdr => Ok(Box::new(radio.receive(
+            SAMPLE_RATE,
+            freq.saturating_sub(crate::dsp::LO_OFFSET_HZ),
+            gain,
+        )?)),
         SourceKind::RemoteTcp(addr) => Ok(Box::new(RtlTcpStream::connect(addr, None)?)),
         SourceKind::DemoSim => Ok(Box::new(MockSdrStream::new())),
     }
@@ -72,6 +118,25 @@ pub struct RtlTcpStream {
 }
 
 impl RtlTcpStream {
+    fn drain_pending(&mut self) -> io::Result<()> {
+        let mut scratch = [0; 16384];
+        let mut drained = 0;
+        self.stream.set_nonblocking(true)?;
+        while drained < 16 * 1024 * 1024 {
+            match self.stream.read(&mut scratch) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => drained += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        self.stream.set_nonblocking(false)?;
+        if drained % 2 != 0 {
+            self.stream.read_exact(&mut scratch[..1])?;
+        }
+        Ok(())
+    }
+
     fn spawn_local() -> io::Result<Self> {
         // Pick a free ephemeral loopback port.
         let port = {
@@ -101,10 +166,10 @@ impl RtlTcpStream {
         let addr = format!("127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_millis(2500);
         loop {
-            if let Ok(Some(status)) = child.try_wait() {
+            if !child_running(&mut child) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("No RTL-SDR found (rtl_tcp exit {status})"),
+                    "No RTL-SDR found (rtl_tcp exited)",
                 ));
             }
             match TcpStream::connect(&addr) {
@@ -115,8 +180,7 @@ impl RtlTcpStream {
                     thread::sleep(Duration::from_millis(40));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop_child(&mut child);
                     return Err(io::Error::new(
                         e.kind(),
                         format!("RTL-SDR connect timeout: {e}"),
@@ -139,15 +203,16 @@ impl RtlTcpStream {
         let mut hdr = [0u8; 12];
         if let Err(e) = stream.read_exact(&mut hdr) {
             if let Some(c) = child.as_mut() {
-                let _ = c.kill();
-                let _ = c.wait();
+                stop_child(c);
             }
-            return Err(io::Error::new(e.kind(), format!("rtl_tcp header error: {e}")));
+            return Err(io::Error::new(
+                e.kind(),
+                format!("rtl_tcp header error: {e}"),
+            ));
         }
         if &hdr[0..4] != b"RTL0" {
             if let Some(c) = child.as_mut() {
-                let _ = c.kill();
-                let _ = c.wait();
+                stop_child(c);
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -172,8 +237,10 @@ impl RtlTcpStream {
             stream,
             tuner,
         };
-        this.send_cmd(CMD_SET_SAMPLE_RATE, SAMPLE_RATE)?;
-        this.send_cmd(CMD_SET_RTL_AGC, 1)?;
+        if this.child.is_none() {
+            this.send_cmd(CMD_SET_SAMPLE_RATE, SAMPLE_RATE)?;
+            this.send_cmd(CMD_SET_RTL_AGC, 1)?;
+        }
         Ok(this)
     }
 
@@ -213,11 +280,53 @@ impl SdrStream for RtlTcpStream {
     }
 }
 
+// Gh0st also reaps exited children on SIGCHLD. If it got the exit first,
+// try_wait returns ECHILD and the PID must no longer be signalled.
+pub(crate) fn child_running(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(None))
+}
+
+fn stop_child(child: &mut Child) {
+    if !child_running(child) {
+        return;
+    }
+    let _ = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    for i in 0..55 {
+        thread::sleep(Duration::from_millis(30));
+        if !child_running(child) {
+            return;
+        }
+        // rtl_tcp goes back to accept after closing an active connection.
+        if i == 35 {
+            let _ = Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status();
+        }
+    }
+    // A failed USB reset can keep the driver in uninterruptible sleep.
+    // Gh0st reaps it on SIGCHLD. Do not block the UI in wait() meanwhile.
+    let _ = child.kill();
+    for _ in 0..10 {
+        if !child_running(child) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 impl Drop for RtlTcpStream {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+            // Let rtl_tcp observe the closed socket and finish its active
+            // transfer before interrupting its next accept loop.
+            thread::sleep(Duration::from_millis(600));
+            stop_child(&mut child);
         }
     }
 }
@@ -335,5 +444,60 @@ impl SdrStream for MockSdrStream {
         let ms = ((n_samples as u64) * 1000 / SAMPLE_RATE as u64).clamp(1, 25);
         thread::sleep(Duration::from_millis(ms));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_mode_changes_reuse_one_socket_and_flush_old_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let radio = UsbRadio::default();
+        *radio.0.lock().unwrap() = Some(RtlTcpStream {
+            child: None,
+            stream: sock,
+            tuner: "test".into(),
+        });
+        let tunes = [
+            (SAMPLE_RATE, 91_544_000),
+            (2_000_000, 1_090_000_000),
+            (240_000, 162_000_000),
+            (250_000, 433_920_000),
+            (250_000, 868_300_000),
+            (SAMPLE_RATE, 91_544_000),
+        ];
+        let server = thread::spawn(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut cmd = [0u8; 5];
+            let mut old = 0;
+            for (rate, freq) in tunes {
+                for (code, value) in [(2, rate), (1, freq), (3, 0), (8, 1)] {
+                    peer.read_exact(&mut cmd).unwrap();
+                    assert_eq!(cmd[0], code);
+                    assert_eq!(u32::from_be_bytes(cmd[1..].try_into().unwrap()), value);
+                }
+                // The first, unfinished sample belongs to the previous channel.
+                peer.write_all(&[old]).unwrap();
+                thread::sleep(Duration::from_millis(110));
+                old += 1;
+                let mut block = vec![old; 262_144 + 3];
+                block[0] = 0;
+                peer.write_all(&block).unwrap();
+            }
+            assert_eq!(peer.read(&mut cmd).unwrap(), 0);
+        });
+        for (i, (rate, freq)) in tunes.into_iter().enumerate() {
+            let mut reader = radio.receive(rate, freq, None).unwrap();
+            let mut pair = [0u8; 2];
+            reader.read_exact(&mut pair).unwrap();
+            assert_eq!(pair, [i as u8 + 1; 2]);
+        }
+        radio.close();
+        server.join().unwrap();
     }
 }

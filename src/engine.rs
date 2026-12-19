@@ -283,7 +283,12 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    pub fn start(cfg: EngineConfig, zones: Arc<Mutex<SharedZones>>) -> Self {
+    pub fn start(
+        cfg: EngineConfig,
+        zones: Arc<Mutex<SharedZones>>,
+        route: crate::remote::Route,
+        radio: crate::sdr::UsbRadio,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let zone_name = zones
             .lock()
@@ -292,7 +297,7 @@ impl EngineHandle {
         let telemetry = Arc::new(Mutex::new(Telemetry::initial(&cfg, &zone_name)));
         let tel_clone = Arc::clone(&telemetry);
         let thread = thread::spawn(move || {
-            worker_main(cfg, zones, rx, tel_clone);
+            worker_main(cfg, zones, rx, tel_clone, route, radio);
         });
         Self {
             tx,
@@ -730,6 +735,8 @@ fn worker_main(
     zones: Arc<Mutex<SharedZones>>,
     rx: Receiver<EngineCmd>,
     shared: Arc<Mutex<Telemetry>>,
+    route: crate::remote::Route,
+    radio: crate::sdr::UsbRadio,
 ) {
     let band = &BANDS[cfg.band_idx.min(BANDS.len() - 1)];
     let mut st = WorkerState {
@@ -789,6 +796,7 @@ fn worker_main(
     let mut iq_buf = vec![0u8; 32_768];
     let mut pcm_buf = Vec::with_capacity(512);
     let mut fft_tick: u32 = 0;
+    let mut first_open = true;
 
     while !st.stop {
         while let Ok(cmd) = rx.try_recv() {
@@ -803,11 +811,17 @@ fn worker_main(
 
         if st.needs_reconnect || sdr.is_none() {
             sdr = None;
+            // Only an initial handoff may reuse the active decoder socket.
+            // Explicit reconnect, I/O error and source changes need a fresh one.
+            if !first_open || st.source_kind != SourceKind::UsbRtlSdr {
+                radio.close();
+            }
+            first_open = false;
             st.mode = RunMode::Connecting;
             st.status_line = format!("Opening {}…", st.source_kind.label());
             st.publish(&shared, &zones);
 
-            match open_source(&st.source_kind) {
+            match open_source(&st.source_kind, &radio, st.freq_hz, st.gain_tenths_db) {
                 Ok(mut dev) => {
                     st.tuner_name = dev.tuner_name().to_string();
                     let _ = dev.set_gain(st.gain_tenths_db);
@@ -825,7 +839,9 @@ fn worker_main(
                     st.spectrum.fill(0);
                     st.status_line = e.to_string();
                     st.publish(&shared, &zones);
-                    if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(500)) {
+                    // Don't keep spawning rtl_tcp while the USB stick is unplugged.
+                    // An explicit reconnect or source change wakes us immediately.
+                    if let Ok(cmd) = rx.recv_timeout(Duration::from_secs(2)) {
                         st.apply_cmd(cmd, &mut sdr, &mut demod, &zones);
                     }
                     continue;
@@ -1007,8 +1023,10 @@ fn worker_main(
             }
         }
 
-        // Write audio to PulseAudio when not verifying.
-        audio.write_pcm(&pcm_buf);
+        // Keep local playback until the browser confirms that it is playing.
+        if !route.send(st.freq_hz, &pcm_buf) {
+            audio.write_pcm(&pcm_buf);
+        }
 
         fft_tick = fft_tick.wrapping_add(1);
         if fft_tick % 3 == 1 {

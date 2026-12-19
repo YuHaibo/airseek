@@ -1,11 +1,11 @@
 Package: airseek
-Version: 0.4.0+local1
+Version: 0.5.0+local4
 Architecture: arm64
 Maintainer: styto <styto@duck.com>
 Section: APPLaunch
 Priority: optional
 Homepage: https://github.com/Styt0/airseek
-Depends: rtl-sdr, pulseaudio-utils
+Depends: rtl-sdr, rtl-433, pulseaudio-utils, iproute2
 Description: All-Band Self-Learning SDR Scanner (AM/NFM/WFM) for Cardputer Zero
  Native Gh0st OS SDR scanner supporting Airband AM, FM Broadcast WFM,
  2m & 70cm Amateur NFM, Marine VHF, PMR446, UHF MilAir, CB 27 MHz, and

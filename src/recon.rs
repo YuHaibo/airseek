@@ -1,17 +1,13 @@
-//! Standalone on-device Digital RF Recon engine for Cardputer Zero (`AirSeek v0.4.0`).
-//!
-//! Runs 100% locally without a PC:
-//! - `Adsb1090`: spawns `/usr/bin/rtl_adsb` -> Mode-S CRC-24 + DF17/18 Callsign, Alt, Speed, Heading, CPR Lat/Lon
-//! - `Ais162`:   spawns local `rtl_tcp -s 240000` @ 162.000 MHz -> dual-channel +/-25 kHz 9600 bps GMSK -> ITU-R M.1371
-//! - `Rtl433`:   spawns `/usr/bin/rtl_433 -F json` @ 433.92 or 868.30 MHz -> 250+ protocols + TPMS vehicle detector
+//! Digital decoders consume the same foreground rtl_tcp connection as the radio.
+//! Only rtl_433 needs a separate decoder process. It receives I/Q on stdin.
 
+use crate::sdr::{RtlTcpStream, SdrStream, UsbRadio};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,6 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::receiver::Receiver;
 
 const AIRCRAFT_TTL: u64 = 60;
+const RTL433_RATE: u32 = 250_000;
+// Share a bounded target list with the web client. The LCD still draws five rows.
+const TARGET_LIMIT: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconMode {
@@ -46,7 +45,7 @@ impl ReconMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Aircraft {
     pub icao: String,
     pub country: &'static str,
@@ -60,11 +59,13 @@ pub struct Aircraft {
     pub dist_km: Option<f32>,
     pub msgs: u32,
     pub last_seen: u64,
+    #[serde(skip)]
     cpr_e: Option<(u32, u32, Instant)>,
+    #[serde(skip)]
     cpr_o: Option<(u32, u32, Instant)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Vessel {
     pub mmsi: String,
     pub country: &'static str,
@@ -82,7 +83,7 @@ pub struct Vessel {
     pub last_seen: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Rtl433Device {
     pub key: String,
     pub id: String,
@@ -143,20 +144,24 @@ impl ReconSnapshot {
 
 pub struct ReconHandle {
     stop_flag: Arc<AtomicBool>,
-    child_pid: Arc<Mutex<Option<u32>>>,
     shared: Arc<Mutex<ReconSnapshot>>,
     join: Option<JoinHandle<()>>,
     demo: bool,
 }
 
 impl ReconHandle {
-    pub fn spawn(mode: ReconMode, rtl433_freq_hz: u32, data_dir: PathBuf, demo: bool, site: Option<Receiver>) -> Self {
+    pub fn spawn(
+        radio: UsbRadio,
+        mode: ReconMode,
+        rtl433_freq_hz: u32,
+        data_dir: PathBuf,
+        demo: bool,
+        site: Option<Receiver>,
+    ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let child_pid = Arc::new(Mutex::new(None));
         let shared = Arc::new(Mutex::new(ReconSnapshot::initial(mode, rtl433_freq_hz)));
 
         let sf = stop_flag.clone();
-        let cp = child_pid.clone();
         let sh = shared.clone();
         let join = thread::Builder::new()
             .name("airseek-recon".into())
@@ -164,10 +169,29 @@ impl ReconHandle {
                 if demo {
                     run_demo_recon(mode, rtl433_freq_hz, sf, sh);
                 } else {
+                    let (rate, center, gain) = match mode {
+                        ReconMode::Adsb1090 => (2_000_000, 1_090_000_000, None),
+                        ReconMode::Ais162 => (240_000, 162_000_000, Some(421)),
+                        ReconMode::Rtl433 => (RTL433_RATE, rtl433_freq_hz, None),
+                    };
+                    let stream = match radio.receive(rate, center, gain) {
+                        Ok(stream) => stream,
+                        Err(e) => {
+                            let mut g = sh.lock().unwrap();
+                            g.seq += 1;
+                            g.status = format!("SDR error: {e}");
+                            return;
+                        }
+                    };
+                    if sf.load(Ordering::Relaxed) {
+                        return;
+                    }
                     match mode {
-                        ReconMode::Adsb1090 => run_adsb_worker(site, &data_dir, sf, cp, sh),
-                        ReconMode::Ais162 => run_ais_worker(site, &data_dir, sf, cp, sh),
-                        ReconMode::Rtl433 => run_rtl433_worker(rtl433_freq_hz, &data_dir, sf, cp, sh),
+                        ReconMode::Adsb1090 => run_adsb_worker(stream, site, &data_dir, sf, sh),
+                        ReconMode::Ais162 => run_ais_worker(stream, site, &data_dir, sf, sh),
+                        ReconMode::Rtl433 => {
+                            run_rtl433_worker(stream, rtl433_freq_hz, &data_dir, sf, sh)
+                        }
                     }
                 }
             })
@@ -175,7 +199,6 @@ impl ReconHandle {
 
         Self {
             stop_flag,
-            child_pid,
             shared,
             join,
             demo,
@@ -196,16 +219,6 @@ impl ReconHandle {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        if let Ok(mut pid_guard) = self.child_pid.lock() {
-            if let Some(pid) = pid_guard.take() {
-                let _ = Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-        }
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -368,6 +381,7 @@ fn decode_cpr_global(le: u32, lo_e: u32, lo: u32, lo_o: u32, newest_odd: bool) -
     }
 }
 
+#[cfg(test)]
 fn parse_hex_14(line: &str) -> Option<[u8; 14]> {
     let clean = line.trim().trim_start_matches('*').trim_end_matches(';');
     if clean.len() != 28 || !clean.is_ascii() {
@@ -380,8 +394,20 @@ fn parse_hex_14(line: &str) -> Option<[u8; 14]> {
     Some(out)
 }
 
-fn apply_adsb_frame(line: &str, map: &mut HashMap<String, Aircraft>, site: Option<Receiver>) -> Option<String> {
-    let raw = parse_hex_14(line)?;
+#[cfg(test)]
+fn apply_adsb_frame(
+    line: &str,
+    map: &mut HashMap<String, Aircraft>,
+    site: Option<Receiver>,
+) -> Option<String> {
+    apply_adsb_bytes(parse_hex_14(line)?, map, site)
+}
+
+fn apply_adsb_bytes(
+    raw: [u8; 14],
+    map: &mut HashMap<String, Aircraft>,
+    site: Option<Receiver>,
+) -> Option<String> {
     let df = (raw[0] >> 3) & 0x1F;
     if df != 17 && df != 18 {
         return None;
@@ -488,87 +514,62 @@ fn apply_adsb_frame(line: &str, map: &mut HashMap<String, Aircraft>, site: Optio
 }
 
 fn run_adsb_worker(
+    mut stream: RtlTcpStream,
     site: Option<Receiver>,
     data_dir: &Path,
     stop: Arc<AtomicBool>,
-    child_pid: Arc<Mutex<Option<u32>>>,
     shared: Arc<Mutex<ReconSnapshot>>,
 ) {
-    let mut child = match Command::new("rtl_adsb")
-        .args(["-Q", "1", "-e", "5"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            if let Ok(mut g) = shared.lock() {
-                g.seq += 1;
-                g.running = false;
-                g.status = format!("rtl_adsb err: {e}");
-            }
-            return;
-        }
-    };
-    if let Ok(mut p) = child_pid.lock() {
-        *p = Some(child.id());
-    }
     if let Ok(mut g) = shared.lock() {
         g.seq += 1;
         g.running = true;
-        g.status = "ADS-B 1090 MHz listening…".into();
+        g.update_adsb_status();
     }
 
-    let Some(stdout) = child.stdout.take() else {
-        return;
-    };
-    let mut reader = BufReader::new(stdout);
     let mut map: HashMap<String, Aircraft> = HashMap::new();
-    let mut line = String::new();
+    let mut detector = crate::adsb_iq::Detector::default();
+    let mut block = vec![0; 65_536];
     let mut frames_rx = 0u32;
-
     while !stop.load(Ordering::Relaxed) {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                if let Some(icao) = apply_adsb_frame(&line, &mut map, site) {
-                    frames_rx = frames_rx.saturating_add(1);
-                    if let Some(ac) = map.get(&icao) {
-                        if ac.msgs == 1 || ac.msgs == 5 || ac.msgs % 30 == 0 {
-                            let j = format!(
-                                "{{\"icao\":\"{}\",\"country\":\"{}\",\"callsign\":\"{}\",\"alt_ft\":{},\"speed_kt\":{},\"heading\":{},\"lat\":{},\"lon\":{},\"msgs\":{},\"last_seen\":{}}}",
-                                ac.icao,
-                                ac.country,
-                                ac.callsign,
-                                ac.alt_ft.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-                                ac.speed_kt.map(|v| format!("{v:.1}")).unwrap_or_else(|| "null".into()),
-                                ac.heading.map(|v| format!("{v:.1}")).unwrap_or_else(|| "null".into()),
-                                ac.lat.map(|v| format!("{v:.5}")).unwrap_or_else(|| "null".into()),
-                                ac.lon.map(|v| format!("{v:.5}")).unwrap_or_else(|| "null".into()),
-                                ac.msgs,
-                                ac.last_seen,
-                            );
-                            append_jsonl(data_dir, "adsb_log.jsonl", &j);
-                        }
-                    }
-                    let mut list: Vec<Aircraft> = map.values().cloned().collect();
-                    list.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| b.msgs.cmp(&a.msgs)));
-                    list.truncate(40);
-                    if let Ok(mut g) = shared.lock() {
-                        g.seq += 1;
-                        g.frames_rx = frames_rx;
-                        g.aircraft = list;
-                        g.update_adsb_status();
-                    }
+        if stream.read_exact(&mut block).is_err() {
+            break;
+        }
+        let previous = frames_rx;
+        detector.push(&block, |raw| {
+            if let Some(icao) = apply_adsb_bytes(raw, &mut map, site) {
+                frames_rx = frames_rx.saturating_add(1);
+                if let Some(ac) = map.get(&icao)
+                    && (ac.msgs == 1 || ac.msgs == 5 || ac.msgs.is_multiple_of(30))
+                {
+                    append_jsonl(
+                        data_dir,
+                        "adsb_log.jsonl",
+                        &serde_json::json!({
+                            "icao": ac.icao, "country": ac.country, "callsign": ac.callsign,
+                            "alt_ft": ac.alt_ft, "speed_kt": ac.speed_kt, "heading": ac.heading,
+                            "lat": ac.lat, "lon": ac.lon, "msgs": ac.msgs, "last_seen": ac.last_seen
+                        })
+                        .to_string(),
+                    );
                 }
             }
-            Err(_) => break,
+        });
+        if frames_rx != previous {
+            let mut list: Vec<Aircraft> = map.values().cloned().collect();
+            list.sort_by(|a, b| {
+                b.last_seen
+                    .cmp(&a.last_seen)
+                    .then_with(|| b.msgs.cmp(&a.msgs))
+            });
+            list.truncate(TARGET_LIMIT);
+            if let Ok(mut g) = shared.lock() {
+                g.seq += 1;
+                g.frames_rx = frames_rx;
+                g.aircraft = list;
+                g.update_adsb_status();
+            }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
     if let Ok(mut g) = shared.lock() {
         g.seq += 1;
         g.running = false;
@@ -673,31 +674,27 @@ pub fn parse_rtl433_json(line: &str, default_mhz: f32) -> Option<Rtl433Device> {
     })
 }
 
+fn rtl433_command(freq_hz: u32) -> Command {
+    let mut cmd = Command::new("rtl_433");
+    // rtl_433 25.02 changes its default to 1 MS/s when parsing -f above
+    // 800 MHz. Set -s last so cu8 stdin always matches the tuner's rate.
+    cmd.args(["-r", "cu8:-", "-f", &freq_hz.to_string()])
+        .args(["-F", "json", "-M", "time:iso", "-M", "level", "-M", "protocol"])
+        .args(["-s", &RTL433_RATE.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    cmd
+}
+
 fn run_rtl433_worker(
+    mut stream: RtlTcpStream,
     freq_hz: u32,
     data_dir: &Path,
     stop: Arc<AtomicBool>,
-    child_pid: Arc<Mutex<Option<u32>>>,
     shared: Arc<Mutex<ReconSnapshot>>,
 ) {
-    let mut child = match Command::new("rtl_433")
-        .args([
-            "-f",
-            &freq_hz.to_string(),
-            "-F",
-            "json",
-            "-M",
-            "time:iso",
-            "-M",
-            "level",
-            "-M",
-            "protocol",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    let mut child = match rtl433_command(freq_hz).spawn() {
         Ok(c) => c,
         Err(e) => {
             if let Ok(mut g) = shared.lock() {
@@ -708,19 +705,50 @@ fn run_rtl433_worker(
             return;
         }
     };
-    if let Ok(mut p) = child_pid.lock() {
-        *p = Some(child.id());
-    }
     let mhz = freq_hz as f32 / 1_000_000.0;
     if let Ok(mut g) = shared.lock() {
         g.seq += 1;
         g.running = true;
-        g.status = format!("rtl_433 {mhz:.2}MHz · 250+ protos");
+        g.status = format!("{mhz:.2} MHz · 0 dev · 0f · 0 TPMS");
     }
 
-    let Some(stdout) = child.stdout.take() else {
-        return;
-    };
+    // Keep decoding while stdin is fed. EOF also ends a quiet rtl_433 session
+    // with no messages, without interrupting a USB transfer in another process.
+    let mut input = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| read_devices(stdout, mhz, data_dir, &stop, &shared));
+        let mut block = vec![0; 32_768];
+        while !stop.load(Ordering::Relaxed) {
+            if stream.read_exact(&mut block).is_err() || input.write_all(&block).is_err() {
+                break;
+            }
+        }
+        drop(input);
+        for _ in 0..12 {
+            if !crate::sdr::child_running(&mut child) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if crate::sdr::child_running(&mut child) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    });
+    if let Ok(mut g) = shared.lock() {
+        g.seq += 1;
+        g.running = false;
+    }
+}
+
+fn read_devices(
+    stdout: std::process::ChildStdout,
+    mhz: f32,
+    data_dir: &Path,
+    stop: &AtomicBool,
+    shared: &Mutex<ReconSnapshot>,
+) {
     let mut reader = BufReader::new(stdout);
     let mut map: HashMap<String, Rtl433Device> = HashMap::new();
     let mut line = String::new();
@@ -738,31 +766,27 @@ fn run_rtl433_worker(
                         .and_modify(|e| {
                             e.hits = e.hits.saturating_add(1);
                             e.rssi = dev.rssi;
+                            e.freq_mhz = dev.freq_mhz;
+                            e.is_tpms = dev.is_tpms;
                             e.summary = dev.summary.clone();
                             e.last_seen = dev.last_seen;
                         })
                         .or_insert(dev);
                     let mut list: Vec<Rtl433Device> = map.values().cloned().collect();
                     list.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
-                    list.truncate(40);
+                    list.truncate(TARGET_LIMIT);
                     let tpms_count = list.iter().filter(|d| d.is_tpms).count();
                     if let Ok(mut g) = shared.lock() {
                         g.seq += 1;
                         g.frames_rx = frames_rx;
                         g.tpms_count = tpms_count;
-                        g.status = format!("rtl_433 {mhz:.2} · {} dev ({} TPMS)", list.len(), tpms_count);
+                        g.status = format!("{mhz:.2} MHz · {} dev · {frames_rx}f · {tpms_count} TPMS", list.len());
                         g.devices = list;
                     }
                 }
             }
             Err(_) => break,
         }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    if let Ok(mut g) = shared.lock() {
-        g.seq += 1;
-        g.running = false;
     }
 }
 
@@ -920,168 +944,86 @@ pub fn apply_ais_payload(payload: &[u8], ch: char, rssi: f32, map: &mut HashMap<
     Some(mmsi)
 }
 
-fn extract_hdlc_ais(fm_48k: &[f32]) -> Vec<Vec<u8>> {
-    let mut found: Vec<Vec<u8>> = Vec::new();
-    for phase in 0..5usize {
-        let mut raw_bits = Vec::with_capacity(fm_48k.len() / 5 + 1);
-        let mut idx = phase;
-        while idx < fm_48k.len() {
-            raw_bits.push(if fm_48k[idx] > 0.0 { 1u8 } else { 0u8 });
-            idx += 5;
-        }
-        if raw_bits.len() < 160 {
+// The slice excludes both 0x7e flags. Only the payload and FCS are stuffed.
+fn ais_frame(bits: &[u8]) -> Option<Vec<u8>> {
+    if !(18 * 8..=1056 + 1056 / 5).contains(&bits.len()) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(bits.len() / 8);
+    let mut ones = 0;
+    let mut n = 0;
+    let mut byte = 0;
+    for &bit in bits {
+        if ones == 5 {
+            if bit != 0 {
+                return None;
+            }
+            ones = 0;
             continue;
         }
-        let mut nrzi = Vec::with_capacity(raw_bits.len() - 1);
-        for w in raw_bits.windows(2) {
-            nrzi.push(if w[0] == w[1] { 1u8 } else { 0u8 });
+        ones = if bit == 1 { ones + 1 } else { 0 };
+        byte |= bit << n;
+        n += 1;
+        if n == 8 {
+            bytes.push(byte);
+            byte = 0;
+            n = 0;
         }
-        let n = nrzi.len();
-        let mut i = 0usize;
-        let mut in_frame = false;
-        let mut ones = 0u8;
-        let mut buf: Vec<u8> = Vec::with_capacity(512);
-        while i < n {
-            let b = nrzi[i];
-            i += 1;
-            if !in_frame {
-                if b == 0
-                    && i + 6 < n
-                    && nrzi[i] == 1
-                    && nrzi[i + 1] == 1
-                    && nrzi[i + 2] == 1
-                    && nrzi[i + 3] == 1
-                    && nrzi[i + 4] == 1
-                    && nrzi[i + 5] == 1
-                    && nrzi[i + 6] == 0
+    }
+    if n != 0 || ones == 5 || !(18..=132).contains(&bytes.len()) {
+        return None;
+    }
+    let len = bytes.len() - 2;
+    let fcs = u16::from_le_bytes([bytes[len], bytes[len + 1]]);
+    bytes.truncate(len);
+    (crc16_ais(&bytes) == fcs).then_some(bytes)
+}
+
+fn extract_hdlc_ais(fm_48k: &[f32]) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    let mut bits = Vec::with_capacity(fm_48k.len() / 5);
+    for phase in 0..5 {
+        bits.clear();
+        let mut samples = fm_48k.iter().skip(phase).step_by(5);
+        let Some(&first) = samples.next() else { break };
+        let mut prev = first > 0.0;
+        let mut window = 0u8;
+        let mut start = None;
+        for &sample in samples {
+            let level = sample > 0.0;
+            let bit = u8::from(level == prev);
+            prev = level;
+            bits.push(bit);
+            window = (window << 1) | bit;
+            if window == 0x7e && bits.len() >= 8 {
+                // A flag can close a frame and open the next. A false flag
+                // in the preceding noise must not consume the real start.
+                let end = bits.len() - 8;
+                if let Some(begin) = start
+                    && begin < end
+                    && let Some(payload) = ais_frame(&bits[begin..end])
+                    && !found.contains(&payload)
                 {
-                    in_frame = true;
-                    ones = 0;
-                    buf.clear();
-                    i += 7;
+                    found.push(payload);
                 }
-                continue;
-            }
-            if b == 1 {
-                ones += 1;
-                if ones == 6 {
-                    if i < n && nrzi[i] == 0 && buf.len() >= 125 {
-                        let flen = buf.len() - 5;
-                        if (120..=1056).contains(&flen) && flen % 8 == 0 {
-                            let nbytes = flen / 8;
-                            let mut bs = vec![0u8; nbytes];
-                            for (bi, dst) in bs.iter_mut().enumerate() {
-                                let mut v = 0u8;
-                                for k in 0..8 {
-                                    if buf[bi * 8 + k] != 0 {
-                                        v |= 1 << k;
-                                    }
-                                }
-                                *dst = v;
-                            }
-                            if nbytes >= 18 {
-                                let calc = crc16_ais(&bs[..nbytes - 2]);
-                                let rx = (bs[nbytes - 2] as u16) | ((bs[nbytes - 1] as u16) << 8);
-                                if calc == rx {
-                                    let pl = bs[..nbytes - 2].to_vec();
-                                    if !found.contains(&pl) {
-                                        found.push(pl);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    in_frame = false;
-                    ones = 0;
-                    buf.clear();
-                    if i < n && nrzi[i] == 0 {
-                        i += 1;
-                    }
-                } else {
-                    buf.push(1);
-                }
-            } else if ones == 5 {
-                ones = 0;
-            } else {
-                ones = 0;
-                buf.push(0);
-            }
-            if buf.len() > 1080 {
-                in_frame = false;
-                ones = 0;
-                buf.clear();
+                start = Some(bits.len());
             }
         }
     }
     found
 }
 
-fn spawn_ais_rtltcp() -> std::io::Result<(Child, TcpStream)> {
-    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-    let mut child = Command::new("rtl_tcp")
-        .args(["-a", "127.0.0.1", "-p", &port.to_string(), "-s", "240000", "-b", "8", "-n", "16"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let addr = format!("127.0.0.1:{port}");
-    let deadline = Instant::now() + Duration::from_millis(2500);
-    loop {
-        if let Ok(Some(st)) = child.try_wait() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("No RTL-SDR ({st})"),
-            ));
-        }
-        match TcpStream::connect(&addr) {
-            Ok(mut s) => {
-                s.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                let mut hdr = [0u8; 12];
-                s.read_exact(&mut hdr)?;
-                // Tune to 162.000 MHz (center between 161.975 Ch A & 162.025 Ch B) + 42.1 dB gain
-                for (cmd, val) in [(0x02u8, 240_000u32), (0x01, 162_000_000), (0x03, 1), (0x04, 421)] {
-                    let mut pkt = [0u8; 5];
-                    pkt[0] = cmd;
-                    pkt[1..5].copy_from_slice(&val.to_be_bytes());
-                    s.write_all(&pkt)?;
-                }
-                return Ok((child, s));
-            }
-            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(40)),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        }
-    }
-}
-
 fn run_ais_worker(
+    mut stream: RtlTcpStream,
     site: Option<Receiver>,
     data_dir: &Path,
     stop: Arc<AtomicBool>,
-    child_pid: Arc<Mutex<Option<u32>>>,
     shared: Arc<Mutex<ReconSnapshot>>,
 ) {
-    let (mut child, mut stream) = match spawn_ais_rtltcp() {
-        Ok(x) => x,
-        Err(e) => {
-            if let Ok(mut g) = shared.lock() {
-                g.seq += 1;
-                g.running = false;
-                g.status = format!("AIS SDR err: {e}");
-            }
-            return;
-        }
-    };
-    if let Ok(mut p) = child_pid.lock() {
-        *p = Some(child.id());
-    }
     if let Ok(mut g) = shared.lock() {
         g.seq += 1;
         g.running = true;
-        g.status = "AIS 161.975 & 162.025 MHz…".into();
+        g.status = "AIS 162 · 0 ships · 0f".into();
     }
 
     // 25-tap LPF @ 8.5 kHz / 240 kHz
@@ -1196,7 +1138,7 @@ fn run_ais_worker(
                     }
                     let mut list: Vec<Vessel> = map.values().cloned().collect();
                     list.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
-                    list.truncate(40);
+                    list.truncate(TARGET_LIMIT);
                     if let Ok(mut g) = shared.lock() {
                         g.seq += 1;
                         g.frames_rx = frames_rx;
@@ -1207,8 +1149,6 @@ fn run_ais_worker(
             }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
     if let Ok(mut g) = shared.lock() {
         g.seq += 1;
         g.running = false;
@@ -1362,6 +1302,50 @@ mod tests {
     }
 
     #[test]
+    fn ais_hdlc_flags_stuffing_and_fcs() {
+        // A position report with runs of ones, sent LSB first over NRZI.
+        let mut payload = [0u8; 21];
+        payload[..5].copy_from_slice(&[0x04, 0x61, 0xff, 0x7e, 0x08]);
+        let flag = [0u8, 1, 1, 1, 1, 1, 1, 0];
+        let encode = |fcs: u16, leading_noise: bool| {
+            let mut bits = Vec::new();
+            if leading_noise {
+                bits.extend(flag);
+                bits.extend([0; 30]);
+            }
+            bits.extend(flag);
+            let mut ones = 0;
+            for byte in payload.into_iter().chain(fcs.to_le_bytes()) {
+                for i in 0..8 {
+                    let bit = (byte >> i) & 1;
+                    bits.push(bit);
+                    ones = if bit == 1 { ones + 1 } else { 0 };
+                    if ones == 5 {
+                        bits.push(0);
+                        ones = 0;
+                    }
+                }
+            }
+            bits.extend(flag);
+            let mut level = 1.0;
+            let mut fm = vec![level; 5];
+            for b in bits {
+                if b == 0 {
+                    level = -level;
+                }
+                fm.extend([level; 5]);
+            }
+            fm
+        };
+        let fcs = crc16_ais(&payload);
+        for noisy in [false, true] {
+            let frames = extract_hdlc_ais(&encode(fcs, noisy));
+            assert_eq!(frames, [payload.to_vec()]);
+        }
+        assert!(extract_hdlc_ais(&encode(fcs ^ 1, false)).is_empty());
+    }
+
+    #[test]
     fn ais_position_independent_of_receiver() {
         let mut payload = [0u8; 21];
         for (start, len, value) in [(0, 6, 1u32), (8, 30, 412123456),
@@ -1384,6 +1368,19 @@ mod tests {
     #[test]
     fn malformed_hex_rejected_before_byte_slicing() {
         assert!(parse_hex_14(&format!("Aé{}", "0".repeat(25))).is_none());
+    }
+
+    #[test]
+    fn rtl433_sets_input_rate_after_frequency_on_both_bands() {
+        for hz in [433_920_000, 868_300_000] {
+            let cmd = rtl433_command(hz);
+            let args: Vec<_> = cmd.get_args().collect();
+            let freq = args.iter().position(|&a| a == "-f").unwrap();
+            let rate = args.iter().position(|&a| a == "-s").unwrap();
+            assert!(rate > freq);
+            assert_eq!(args[freq + 1], hz.to_string().as_str());
+            assert_eq!(args[rate + 1], RTL433_RATE.to_string().as_str());
+        }
     }
 
     #[test]

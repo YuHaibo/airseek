@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <title>AirSeek</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <div id="air-ui" lang="zh-CN">
+      <div class="app" hidden id="a-app">
+        <aside id="a-rail" class="rail"></aside>
+        <section class="pane">
+          <header class="bar" id="a-bar"></header>
+          <div id="a-body" class="mainBody"></div>
+          <div class="notify" id="a-note" role="status" hidden></div>
+          <div class="foot">
+            <div class="route" id="a-out" aria-live="polite"></div>
+            <nav id="a-bottom" class="navFoot"></nav>
+          </div>
+        </section>
+      </div>
+      <div id="a-offline" class="offline" aria-live="polite" hidden></div>
+      <dialog id="a-dialog" aria-labelledby="a-name"></dialog>
+    </div>
+  </body>
+</html>

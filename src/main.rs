@@ -4,8 +4,10 @@
 //! Marine VHF NFM, PMR446 NFM, UHF MilAir AM, CB 27 MHz, and Wide 24-1700 MHz),
 //! with self-learning Monitor mode, per-band Zones, and extensible Benelux DBs.
 
+mod adsb_iq;
 mod audio;
 mod bandplan;
+mod control;
 mod dsp;
 mod engine;
 mod fft;
@@ -13,6 +15,7 @@ mod freqdb;
 mod monitor;
 mod receiver;
 mod recon;
+mod remote;
 mod sdr;
 
 use bandplan::{BANDS, Modulation, band_index_by_id, format_freq_mhz, format_step};
@@ -97,6 +100,9 @@ const CMD_SPEC_WFALL: u32 = 25;
 const CMD_SPEC_CLEAR: u32 = 26;
 const CMD_SPEC_NEXT_BAND: u32 = 27;
 const CMD_OPEN_RECON: u32 = 28;
+const CMD_WEB: u32 = 29;
+const CMD_WEB_OFF: u32 = 30;
+const CMD_LOCAL: u32 = 31;
 
 // ReconPage command IDs.
 const REC_MODE: u32 = 301;
@@ -151,6 +157,12 @@ enum PendingAction {
 
 struct AirSeekPage {
     sim_mode: bool,
+    radio: sdr::UsbRadio,
+    route: remote::Route,
+    web: Option<remote::Remote>,
+    recon: Option<ReconPage>,
+    site: Option<Receiver>,
+    covered: bool,
     band_idx: usize,
     modulation: Modulation,
     freq_hz: u32,
@@ -214,6 +226,12 @@ impl AirSeekPage {
         };
         Self {
             sim_mode,
+            radio: sdr::UsbRadio::default(),
+            route: remote::Route::default(),
+            web: None,
+            recon: None,
+            site: None,
+            covered: false,
             band_idx: 0,
             modulation: band.modulation,
             freq_hz: band.default_hz,
@@ -336,9 +354,15 @@ impl AirSeekPage {
             auto_skip_const: self.auto_skip_const,
             voice_filter: self.voice_filter,
         };
+        self.last_seq = 0;
         self.tel = Telemetry::initial(&cfg, &zone_name);
         self.refresh_context();
-        self.engine = Some(EngineHandle::start(cfg, zones));
+        self.engine = Some(EngineHandle::start(
+            cfg,
+            zones,
+            self.route.clone(),
+            self.radio.clone(),
+        ));
         if self.refresh_timer.is_none() {
             self.refresh_timer = Some(cx.every(80));
         }
@@ -473,7 +497,11 @@ impl AirSeekPage {
 
 impl Page for AirSeekPage {
     fn title(&self) -> &str {
-        "AirSeek"
+        if self.recon.is_some() {
+            "Digital Recon"
+        } else {
+            "AirSeek"
+        }
     }
 
     fn icon(&self) -> &str {
@@ -481,10 +509,20 @@ impl Page for AirSeekPage {
     }
 
     fn context(&self) -> Option<&str> {
-        Some(&self.context_str)
+        if self.recon.is_some() {
+            None
+        } else {
+            Some(&self.context_str)
+        }
     }
 
     fn status(&self) -> Option<(&str, Tone)> {
+        if self.route.playing() && self.recon.is_none() && !self.analyzer_view {
+            return Some(("WEB", Tone::Info));
+        }
+        if let Some(rec) = &self.recon {
+            return rec.status();
+        }
         match self.tel.mode {
             RunMode::RxActive => Some(("RX", Tone::Ok)),
             RunMode::Verifying => Some(("CHK", Tone::Info)),
@@ -504,6 +542,9 @@ impl Page for AirSeekPage {
     }
 
     fn bars(&self) -> Bars {
+        if let Some(rec) = &self.recon {
+            return rec.bars();
+        }
         if self.analyzer_view {
             let base_lbl = if self.baseline_db.is_some() { "ClrBs" } else { "Base" };
             return Bars::top()
@@ -534,6 +575,27 @@ impl Page for AirSeekPage {
     }
 
     fn commands(&self, c: &mut Commands) {
+        c.group("Wi-Fi");
+        c.add(
+            Command::action(
+                CMD_WEB,
+                if self.web.is_some() {
+                    "Web address & new PIN"
+                } else {
+                    "Enable Wi-Fi remote"
+                },
+            )
+            .keys("i")
+            .opens(),
+        );
+        if self.web.is_some() {
+            c.add(Command::action(CMD_LOCAL, "Audio to device").keys("j"));
+            c.add(Command::action(CMD_WEB_OFF, "Turn off remote").keys("u"));
+        }
+        if let Some(rec) = &self.recon {
+            rec.commands(c);
+            return;
+        }
         c.group("Recon & Spectrum");
         c.add(
             Command::toggle(CMD_ANALYZER, "FFT Spectrum & Waterfall", self.analyzer_view).keys("w"),
@@ -662,6 +724,7 @@ impl Page for AirSeekPage {
         }
 
         let data_dir = cx.data_dir();
+        self.site = Receiver::load(&data_dir);
         let shared = SharedZones::open(&data_dir, &self.zone_id);
         self.zone_id = shared.active.id.clone();
         self.zones = Some(Arc::new(Mutex::new(shared)));
@@ -671,7 +734,17 @@ impl Page for AirSeekPage {
         self.start_engine(cx);
     }
 
+    fn back(&mut self, cx: &mut Cx) -> bool {
+        if self.recon.is_some() {
+            self.exit_recon(cx);
+            false
+        } else {
+            true
+        }
+    }
+
     fn uncovered(&mut self, cx: &mut Cx) {
+        self.covered = false;
         let action = self.pending.lock().ok().and_then(|mut g| g.take());
         if let Some(zones) = self.zones.as_ref()
             && let Ok(z) = zones.lock()
@@ -702,7 +775,7 @@ impl Page for AirSeekPage {
             None => {}
         }
         // Re-start SDR engine if we just returned from ReconPage (which owned the RTL-SDR)
-        if self.engine.is_none() && self.in_front {
+        if self.engine.is_none() && self.in_front && self.recon.is_none() {
             self.start_engine(cx);
         }
     }
@@ -711,26 +784,57 @@ impl Page for AirSeekPage {
         self.in_front = in_front;
         if in_front {
             cx.keep_awake(self.keep_awake);
-            self.start_engine(cx);
+            if let Some(rec) = &mut self.recon {
+                rec.start(cx)
+            } else {
+                self.start_engine(cx);
+                if self.analyzer_view {
+                    self.send(EngineCmd::SetAnalyzer(true));
+                }
+            }
         } else {
+            self.web = None;
             self.save_settings(cx);
-            self.stop_engine(cx);
+            if let Some(rec) = &mut self.recon {
+                rec.stop(cx)
+            } else {
+                self.stop_engine(cx)
+            }
+            self.radio.close();
         }
     }
 
     fn stop(&mut self, cx: &mut Cx) {
+        self.web = None;
+        if let Some(mut rec) = self.recon.take() {
+            rec.stop(cx)
+        }
         self.save_settings(cx);
         self.stop_engine(cx);
+        self.radio.close();
     }
 
-    fn timer(&mut self, _: Timer, cx: &mut Cx) {
-        if self.sync_telemetry() {
+    fn timer(&mut self, t: Timer, cx: &mut Cx) {
+        if let Some(rec) = &mut self.recon {
+            rec.timer(t, cx)
+        } else if self.sync_telemetry() {
             cx.redraw();
         }
+        self.poll_web(cx);
     }
 
     fn command(&mut self, id: u32, step: Step, cx: &mut Cx) {
         match id {
+            CMD_WEB => self.show_web(cx),
+            CMD_LOCAL => {
+                self.route.local();
+                cx.toast("Audio on device");
+            }
+            CMD_WEB_OFF => {
+                self.web = None;
+                cx.toast("Wi-Fi remote off");
+            }
+            _ if self.recon.is_some() => self.recon.as_mut().unwrap().command(id, step, cx),
             CMD_TOGGLE_MON => {
                 self.monitoring = !self.monitoring;
                 self.send(EngineCmd::SetMonitoring(self.monitoring));
@@ -741,9 +845,14 @@ impl Page for AirSeekPage {
                 cx.toast(&format!("Skipped {}", format_freq_mhz(self.freq_hz)));
             }
             CMD_HOLD => self.send(EngineCmd::ToggleHold),
-            CMD_BANDS => self.open_bands_page(cx),
-            CMD_CHANNELS => self.open_channels_page(cx),
-            CMD_ZONES => self.open_zones_page(cx),
+            CMD_BANDS | CMD_CHANNELS | CMD_ZONES => {
+                self.covered = self.zones.is_some();
+                match id {
+                    CMD_BANDS => self.open_bands_page(cx),
+                    CMD_CHANNELS => self.open_channels_page(cx),
+                    _ => self.open_zones_page(cx),
+                }
+            }
             CMD_MON_STYLE => {
                 let len = MON_STYLES.len();
                 self.mon_style_idx = match step {
@@ -866,18 +975,22 @@ impl Page for AirSeekPage {
                 self.send(EngineCmd::ResetMaxHold);
                 cx.toast("Peaks cleared");
             }
-            CMD_OPEN_RECON => {
-                // Release rtl_tcp cleanly so ReconPage owns the USB RTL-SDR dongle!
-                self.analyzer_view = false;
-                self.stop_engine(cx);
-                let data_dir = cx.data_dir();
-                cx.push(ReconPage::new(data_dir, self.use_demo));
-            }
+            CMD_OPEN_RECON => self.enter_recon(cx, ReconMode::Adsb1090, 433_920_000),
             _ => {}
         }
     }
 
     fn answer(&mut self, id: u32, answer: Answer, cx: &mut Cx) {
+        if id == CMD_WEB {
+            return;
+        }
+        if let Some(rec) = &mut self.recon {
+            rec.answer(id, answer, cx);
+            if !rec.demo {
+                self.site = rec.site;
+            }
+            return;
+        }
         if let (CMD_TUNE_DIALOG, Answer::Yes(raw)) = (id, answer) {
             if let Ok(mhz) = raw.trim().replace(',', ".").parse::<f64>() {
                 let hz = (mhz * 1_000_000.0).round() as u32;
@@ -896,6 +1009,9 @@ impl Page for AirSeekPage {
     }
 
     fn key(&mut self, key: Key, cx: &mut Cx) {
+        if let Some(rec) = &mut self.recon {
+            return rec.key(key, cx);
+        }
         if self.analyzer_view {
             match key {
                 Key::Left => {
@@ -960,6 +1076,9 @@ impl Page for AirSeekPage {
     }
 
     fn draw(&self, ui: &mut Ui) {
+        if let Some(rec) = &self.recon {
+            return rec.draw(ui);
+        }
         let t = *ui.theme();
         let (x, w) = ui.column();
         let band = &BANDS[self.band_idx];
@@ -1803,6 +1922,7 @@ impl Page for ZonesPage {
 
 /// Page 5: Standalone Digital RF Recon (`t` key) — ADS-B 1090 Radar, AIS 162 Vessels, rtl_433 / TPMS!
 struct ReconPage {
+    radio: sdr::UsbRadio,
     site: Option<Receiver>,
     data_dir: PathBuf,
     demo: bool,
@@ -1818,8 +1938,9 @@ struct ReconPage {
 }
 
 impl ReconPage {
-    fn new(data_dir: PathBuf, demo: bool) -> Self {
+    fn new(data_dir: PathBuf, demo: bool, radio: sdr::UsbRadio) -> Self {
         Self {
+            radio,
             site: if demo { Some(Receiver::DEMO) } else { Receiver::load(&data_dir) },
             data_dir,
             demo,
@@ -1843,6 +1964,7 @@ impl ReconPage {
         self.last_seq = 0;
         self.snap = ReconSnapshot::initial(self.mode, self.rtl433_freq_hz);
         self.handle = Some(ReconHandle::spawn(
+            self.radio.clone(),
             self.mode,
             self.rtl433_freq_hz,
             self.data_dir.clone(),
@@ -2168,6 +2290,7 @@ impl Page for ReconPage {
 }
 
 fn main() {
-    let sim_mode = std::env::args().any(|a| a == "--sim");
+    let sim_mode =
+        std::env::args().any(|a| a == "--sim") && !std::env::args().any(|a| a == "--usb");
     gh0st_app::run(AirSeekPage::new(sim_mode));
 }

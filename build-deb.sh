@@ -21,5 +21,8 @@ install -m 0755 "$bin" "$root/usr/share/APPLaunch/bin/$pkg"
 install -m 0644 icon.png "$root/usr/share/APPLaunch/share/images/$pkg.png"
 install -m 0644 LICENSE "$root/usr/share/doc/$pkg/copyright"
 install -m 0644 gh0st-app-NOTICES.txt "$root/usr/share/doc/$pkg/gh0st-app-NOTICES.txt"
+install -m 0644 web/NOTICES.txt "$root/usr/share/doc/$pkg/web-NOTICES.txt"
+install -m 0644 README.md "$root/usr/share/doc/$pkg/README.md"
+install -m 0644 README.zh-CN.md "$root/usr/share/doc/$pkg/README.zh-CN.md"
 
 dpkg-deb --root-owner-group --build "$root" "${pkg}_${ver}_${arch}.deb"

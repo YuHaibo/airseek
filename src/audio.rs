@@ -73,7 +73,9 @@ impl AudioSink {
 
     pub fn stop(&mut self) {
         self.stdin.take();
-        if let Some(mut child) = self.child.take() {
+        if let Some(mut child) = self.child.take()
+            && crate::sdr::child_running(&mut child)
+        {
             let _ = child.kill();
             let _ = child.wait();
         }
