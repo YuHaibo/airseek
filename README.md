@@ -44,6 +44,32 @@ Built in pure Rust on Gh0st OS SDK v1 (`gh0st-app`), designed for low CPU/RAM us
 | `v` | Toggle Voice filter (VAD) |
 | `8` | Menu (Step, Gain, Modulation, Hang time, Source, Keep awake) |
 
+## Digital Recon receiver location
+
+Press `T` to enter Digital Recon. Use `5` to switch between ADS-B, AIS and
+rtl_433. In ADS-B or AIS, press `R` to set the receiver location, or press
+`7` when the screen shows **Set RX**. Enter latitude then longitude in
+decimal degrees, for example `30.27,120.15`. West and south are negative.
+The keypad also accepts a space between coordinates and `*` as a decimal
+point. Saving a changed location restarts the current decoder.
+
+AirSeek stores the coordinates locally in `~/.local/share/airseek/receiver.txt`.
+You can edit this file directly while Digital Recon is closed. Use one line
+with a decimal point and a comma separator. Remove the file to clear the
+reference. Update the location when travelling.
+
+- Without a valid location, the list stays available. ADS-B requires a recent
+  even/odd airborne CPR pair for position. AIS reports its own coordinates.
+  Receiver distances and radar are unavailable until a location is set.
+- With a location, press `7` to alternate between the list and radar and
+  `6` to change range. Single-frame airborne CPR assumes a nearby receiver
+  within 180 nautical miles. A distant or incorrect reference can produce
+  ambiguous positions. Only demo mode uses the Antwerp reference.
+- Aircraft disappear after 60 seconds without messages. The list shows up
+  to 40 recent aircraft. The frame count remains cumulative for the session.
+- Country labels reflect known address allocations. Unmapped aircraft
+  addresses display `??`. Existing JSONL logs are left unchanged.
+
 ## Build & Package
 
 ```sh

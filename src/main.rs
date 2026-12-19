@@ -11,6 +11,7 @@ mod engine;
 mod fft;
 mod freqdb;
 mod monitor;
+mod receiver;
 mod recon;
 mod sdr;
 
@@ -22,7 +23,8 @@ use engine::{
 use gh0st_app::gfx::Rect;
 use gh0st_app::prelude::*;
 use monitor::{ChannelEntry, MonitorStyle, SkipState, ZoneSummary};
-use recon::{DEFAULT_REF_LAT, DEFAULT_REF_LON, ReconHandle, ReconMode, ReconSnapshot};
+use receiver::Receiver;
+use recon::{ReconHandle, ReconMode, ReconSnapshot};
 use sdr::SourceKind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -100,6 +102,7 @@ const CMD_OPEN_RECON: u32 = 28;
 const REC_MODE: u32 = 301;
 const REC_OPT: u32 = 302;
 const REC_VIEW: u32 = 303;
+const REC_SITE: u32 = 304;
 
 // ChannelsPage command IDs.
 const CH_HOP_ONLY: u32 = 101;
@@ -1800,6 +1803,7 @@ impl Page for ZonesPage {
 
 /// Page 5: Standalone Digital RF Recon (`t` key) — ADS-B 1090 Radar, AIS 162 Vessels, rtl_433 / TPMS!
 struct ReconPage {
+    site: Option<Receiver>,
     data_dir: PathBuf,
     demo: bool,
     mode: ReconMode,
@@ -1816,6 +1820,7 @@ struct ReconPage {
 impl ReconPage {
     fn new(data_dir: PathBuf, demo: bool) -> Self {
         Self {
+            site: if demo { Some(Receiver::DEMO) } else { Receiver::load(&data_dir) },
             data_dir,
             demo,
             mode: ReconMode::Adsb1090,
@@ -1842,6 +1847,7 @@ impl ReconPage {
             self.rtl433_freq_hz,
             self.data_dir.clone(),
             self.demo,
+            self.site,
         ));
     }
 
@@ -1871,8 +1877,13 @@ impl ReconPage {
         ui.canvas().fill(Rect::new(cx, cy - rad, 1, rad * 2 + 1), rgb565(18, 32, 48));
         ui.canvas().fill(Rect::new(cx - 2, cy - 2, 4, 4), rgb565(244, 114, 182));
 
-        let km_per_deg_lat = 111.32f64;
-        let km_per_deg_lon = 111.32f64 * DEFAULT_REF_LAT.to_radians().cos();
+        let Some(site) = self.site else { return };
+        let range = self.range_km as f64;
+        let point = |lat: Option<f64>, lon: Option<f64>| {
+            let (east, north) = site.radar(lat?, lon?, range)?;
+            let scale = rad as f64 / range;
+            Some((cx + (east * scale).round() as i32, cy - (north * scale).round() as i32))
+        };
 
         let info_x = cx + rad + 10;
         let info_w = (box_r.x + box_r.w - info_x - 3).max(40);
@@ -1883,14 +1894,8 @@ impl ReconPage {
             t.f.small_bold.draw_elided(ui.canvas(), info_x, y_cur, &hdr, info_w, t.c.accent);
             y_cur += 14;
             for (idx, ac) in self.snap.aircraft.iter().enumerate() {
-                if let (Some(lat), Some(lon)) = (ac.lat, ac.lon) {
-                    let dx_km = (lon - DEFAULT_REF_LON) * km_per_deg_lon;
-                    let dy_km = (lat - DEFAULT_REF_LAT) * km_per_deg_lat;
-                    let px = cx + ((dx_km / self.range_km as f64) * rad as f64) as i32;
-                    let py = cy - ((dy_km / self.range_km as f64) * rad as f64) as i32;
-                    if (px - cx).abs() <= rad && (py - cy).abs() <= rad {
-                        ui.canvas().fill(Rect::new(px - 2, py - 2, 4, 4), t.c.accent);
-                    }
+                if let Some((px, py)) = point(ac.lat, ac.lon) {
+                    ui.canvas().fill(Rect::new(px - 2, py - 2, 4, 4), t.c.accent);
                 }
                 if idx < 5 && y_cur <= box_r.y + box_r.h - 4 {
                     let name = if ac.callsign.is_empty() { &ac.icao } else { &ac.callsign };
@@ -1909,14 +1914,8 @@ impl ReconPage {
             t.f.small_bold.draw_elided(ui.canvas(), info_x, y_cur, &hdr, info_w, t.c.tone(Tone::Ok));
             y_cur += 14;
             for (idx, v) in self.snap.vessels.iter().enumerate() {
-                if let (Some(lat), Some(lon)) = (v.lat, v.lon) {
-                    let dx_km = (lon - DEFAULT_REF_LON) * km_per_deg_lon;
-                    let dy_km = (lat - DEFAULT_REF_LAT) * km_per_deg_lat;
-                    let px = cx + ((dx_km / self.range_km as f64) * rad as f64) as i32;
-                    let py = cy - ((dy_km / self.range_km as f64) * rad as f64) as i32;
-                    if (px - cx).abs() <= rad && (py - cy).abs() <= rad {
-                        ui.canvas().fill(Rect::new(px - 2, py - 2, 4, 4), t.c.tone(Tone::Ok));
-                    }
+                if let Some((px, py)) = point(v.lat, v.lon) {
+                    ui.canvas().fill(Rect::new(px - 2, py - 2, 4, 4), t.c.tone(Tone::Ok));
                 }
                 if idx < 5 && y_cur <= box_r.y + box_r.h - 4 {
                     let name = if v.name.is_empty() { &v.mmsi } else { &v.name };
@@ -1950,6 +1949,32 @@ impl Page for ReconPage {
         }
     }
 
+    fn commands(&self, c: &mut Commands) {
+        if !self.demo && self.mode != ReconMode::Rtl433 {
+            c.add(Command::action(REC_SITE, "Receiver location").keys("r").opens());
+        }
+    }
+
+    fn answer(&mut self, id: u32, answer: Answer, cx: &mut Cx) {
+        if let (REC_SITE, Answer::Yes(input)) = (id, answer) {
+            // The Cardputer keypad may emit '*' for the decimal key.
+            let normalized = input.trim().replace('*', ".");
+            let Some(site) = Receiver::parse(&normalized) else {
+                cx.toast_tone(Tone::Warning, "Invalid latitude,longitude");
+                return;
+            };
+            if site.save(&self.data_dir).is_err() {
+                cx.toast_tone(Tone::Warning, "Cannot save receiver.txt");
+                return;
+            }
+            if self.site != Some(site) {
+                self.site = Some(site);
+                self.restart_worker();
+            }
+            cx.toast("Receiver location saved");
+        }
+    }
+
     fn bars(&self) -> Bars {
         let opt_lbl = match self.mode {
             ReconMode::Rtl433 => {
@@ -1965,9 +1990,9 @@ impl Page for ReconPage {
                 _ => "100k",
             },
         };
-        let view_lbl = if self.mode == ReconMode::Rtl433 {
-            "List"
-        } else if self.radar_view {
+        let view_lbl = if self.site.is_none() && self.mode != ReconMode::Rtl433 {
+            "Set RX"
+        } else if self.mode == ReconMode::Rtl433 || self.radar_view {
             "List"
         } else {
             "Radar"
@@ -2027,6 +2052,14 @@ impl Page for ReconPage {
                     cx.redraw();
                 }
             }
+            REC_VIEW | REC_SITE if self.mode != ReconMode::Rtl433
+                && !self.demo && (id == REC_SITE || self.site.is_none()) => {
+                let current = self.site.map(Receiver::coordinates).unwrap_or_default();
+                let dialog = Dialog::text("Receiver lat,lon", "30.27,120.15")
+                    .value(&current)
+                    .yes("save");
+                cx.ask(REC_SITE, dialog);
+            }
             REC_VIEW => {
                 self.radar_view = !self.radar_view;
                 cx.redraw();
@@ -2045,11 +2078,9 @@ impl Page for ReconPage {
                 self.scroll = self.scroll.saturating_add(1);
                 cx.redraw();
             }
-            Key::Enter => {
-                if self.mode != ReconMode::Rtl433 {
-                    self.radar_view = !self.radar_view;
-                    cx.redraw();
-                }
+            Key::Enter if self.mode != ReconMode::Rtl433 && self.site.is_some() => {
+                self.radar_view = !self.radar_view;
+                cx.redraw();
             }
             _ => {}
         }
@@ -2070,7 +2101,7 @@ impl Page for ReconPage {
             if self.snap.running { t.c.accent } else { t.c.tone(Tone::Warning) },
         );
 
-        if self.mode != ReconMode::Rtl433 && self.radar_view {
+        if self.mode != ReconMode::Rtl433 && self.radar_view && self.site.is_some() {
             self.draw_radar(ui, x, w, 96);
         } else {
             // Scrollable table list (6 rows x 16 px = 96 px)
@@ -2127,7 +2158,11 @@ impl Page for ReconPage {
 
         // Footer hint (14 px)
         let foot = ui.take(14);
-        let hint = "5=Mode  6=Band/Rng  7=View  Esc=SDR";
+        let hint = if self.mode != ReconMode::Rtl433 && !self.demo {
+            "5=Mode 6=Range 7=View R=Set RX"
+        } else {
+            "5=Mode  6=Band/Rng  7=View  Esc=SDR"
+        };
         t.f.small.draw_elided(ui.canvas(), x, foot.y + 10, hint, w, t.c.muted);
     }
 }

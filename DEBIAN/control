@@ -1,5 +1,5 @@
 Package: airseek
-Version: 0.4.0
+Version: 0.4.0+local1
 Architecture: arm64
 Maintainer: styto <styto@duck.com>
 Section: APPLaunch

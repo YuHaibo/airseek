@@ -17,8 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_REF_LAT: f64 = 51.2194; // Antwerp / EBAW area
-pub const DEFAULT_REF_LON: f64 = 4.4025;
+use crate::receiver::Receiver;
+
+const AIRCRAFT_TTL: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconMode {
@@ -109,6 +110,21 @@ pub struct ReconSnapshot {
 }
 
 impl ReconSnapshot {
+    fn expire_aircraft(&mut self, now: u64) {
+        let before = self.aircraft.len();
+        self.aircraft.retain(|ac| now.saturating_sub(ac.last_seen) < AIRCRAFT_TTL);
+        if before != self.aircraft.len() {
+            self.seq += 1;
+            if self.running {
+                self.update_adsb_status();
+            }
+        }
+    }
+
+    fn update_adsb_status(&mut self) {
+        self.status = format!("ADS-B 1090 · {} planes · {}f", self.aircraft.len(), self.frames_rx);
+    }
+
     pub fn initial(mode: ReconMode, rtl433_freq_hz: u32) -> Self {
         Self {
             seq: 0,
@@ -130,10 +146,11 @@ pub struct ReconHandle {
     child_pid: Arc<Mutex<Option<u32>>>,
     shared: Arc<Mutex<ReconSnapshot>>,
     join: Option<JoinHandle<()>>,
+    demo: bool,
 }
 
 impl ReconHandle {
-    pub fn spawn(mode: ReconMode, rtl433_freq_hz: u32, data_dir: PathBuf, demo: bool) -> Self {
+    pub fn spawn(mode: ReconMode, rtl433_freq_hz: u32, data_dir: PathBuf, demo: bool, site: Option<Receiver>) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let child_pid = Arc::new(Mutex::new(None));
         let shared = Arc::new(Mutex::new(ReconSnapshot::initial(mode, rtl433_freq_hz)));
@@ -148,8 +165,8 @@ impl ReconHandle {
                     run_demo_recon(mode, rtl433_freq_hz, sf, sh);
                 } else {
                     match mode {
-                        ReconMode::Adsb1090 => run_adsb_worker(&data_dir, sf, cp, sh),
-                        ReconMode::Ais162 => run_ais_worker(&data_dir, sf, cp, sh),
+                        ReconMode::Adsb1090 => run_adsb_worker(site, &data_dir, sf, cp, sh),
+                        ReconMode::Ais162 => run_ais_worker(site, &data_dir, sf, cp, sh),
                         ReconMode::Rtl433 => run_rtl433_worker(rtl433_freq_hz, &data_dir, sf, cp, sh),
                     }
                 }
@@ -161,13 +178,19 @@ impl ReconHandle {
             child_pid,
             shared,
             join,
+            demo,
         }
     }
 
     pub fn snapshot(&self) -> ReconSnapshot {
         self.shared
             .lock()
-            .map(|g| g.clone())
+            .map(|mut g| {
+                if !self.demo && g.mode == ReconMode::Adsb1090 {
+                    g.expire_aircraft(now_unix());
+                }
+                g.clone()
+            })
             .unwrap_or_else(|_| ReconSnapshot::initial(ReconMode::Adsb1090, 433_920_000))
     }
 
@@ -209,16 +232,6 @@ fn append_jsonl(dir: &Path, file: &str, line: &str) {
     }
 }
 
-fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let r = 6371.0;
-    let p1 = lat1.to_radians();
-    let p2 = lat2.to_radians();
-    let dp = (lat2 - lat1).to_radians();
-    let dl = (lon2 - lon1).to_radians();
-    let a = (dp * 0.5).sin().powi(2) + p1.cos() * p2.cos() * (dl * 0.5).sin().powi(2);
-    2.0 * r * a.sqrt().min(1.0).asin()
-}
-
 fn icao_country(icao: u32) -> &'static str {
     match icao {
         0x448000..=0x44FFFF => "BE",
@@ -234,7 +247,8 @@ fn icao_country(icao: u32) -> &'static str {
         0x440000..=0x447FFF => "AT",
         0x458000..=0x45FFFF => "DK",
         0xA00000..=0xAFFFFF => "US",
-        _ => "EU",
+        0x780000..=0x7BFFFF => "CN",
+        _ => "??",
     }
 }
 
@@ -249,6 +263,7 @@ fn mid_country(mid: u32) -> &'static str {
         219..=220 => "DK",
         257..=259 => "NO",
         265..=266 => "SE",
+        412..=414 => "CN",
         _ => "INT",
     }
 }
@@ -295,10 +310,10 @@ fn cpr_nl(lat: f64) -> i32 {
     ((2.0 * std::f64::consts::PI) / val.acos()).floor().clamp(1.0, 59.0) as i32
 }
 
-fn decode_cpr_local(lat_cpr: u32, lon_cpr: u32, odd: bool, ref_lat: f64, ref_lon: f64) -> Option<(f64, f64)> {
+fn decode_cpr_local(lat_cpr: u32, lon_cpr: u32, odd: bool, site: Receiver) -> Option<(f64, f64)> {
     let dlat = 360.0 / if odd { 59.0 } else { 60.0 };
     let yz = lat_cpr as f64 / 131072.0;
-    let j = (ref_lat / dlat).floor() + (0.5 + (ref_lat.rem_euclid(dlat) / dlat) - yz).floor();
+    let j = (site.lat / dlat).floor() + (0.5 + (site.lat.rem_euclid(dlat) / dlat) - yz).floor();
     let lat = dlat * (j + yz);
     if !(-90.0..=90.0).contains(&lat) {
         return None;
@@ -306,7 +321,7 @@ fn decode_cpr_local(lat_cpr: u32, lon_cpr: u32, odd: bool, ref_lat: f64, ref_lon
     let nl = (cpr_nl(lat) - if odd { 1 } else { 0 }).max(1);
     let dlon = 360.0 / nl as f64;
     let xz = lon_cpr as f64 / 131072.0;
-    let m = (ref_lon / dlon).floor() + (0.5 + (ref_lon.rem_euclid(dlon) / dlon) - xz).floor();
+    let m = (site.lon / dlon).floor() + (0.5 + (site.lon.rem_euclid(dlon) / dlon) - xz).floor();
     let mut lon = dlon * (m + xz);
     if lon > 180.0 {
         lon -= 360.0;
@@ -314,7 +329,7 @@ fn decode_cpr_local(lat_cpr: u32, lon_cpr: u32, odd: bool, ref_lat: f64, ref_lon
     if lon < -180.0 {
         lon += 360.0;
     }
-    if haversine_km(ref_lat, ref_lon, lat, lon) > 420.0 {
+    if site.distance(lat, lon) >= 180.0 * 1.852 {
         return None;
     }
     Some((lat, lon))
@@ -355,7 +370,7 @@ fn decode_cpr_global(le: u32, lo_e: u32, lo: u32, lo_o: u32, newest_odd: bool) -
 
 fn parse_hex_14(line: &str) -> Option<[u8; 14]> {
     let clean = line.trim().trim_start_matches('*').trim_end_matches(';');
-    if clean.len() != 28 {
+    if clean.len() != 28 || !clean.is_ascii() {
         return None;
     }
     let mut out = [0u8; 14];
@@ -365,7 +380,7 @@ fn parse_hex_14(line: &str) -> Option<[u8; 14]> {
     Some(out)
 }
 
-fn apply_adsb_frame(line: &str, map: &mut HashMap<String, Aircraft>) -> Option<String> {
+fn apply_adsb_frame(line: &str, map: &mut HashMap<String, Aircraft>, site: Option<Receiver>) -> Option<String> {
     let raw = parse_hex_14(line)?;
     let df = (raw[0] >> 3) & 0x1F;
     if df != 17 && df != 18 {
@@ -381,6 +396,7 @@ fn apply_adsb_frame(line: &str, map: &mut HashMap<String, Aircraft>) -> Option<S
     let now_s = now_unix();
     let now_i = Instant::now();
 
+    map.retain(|_, ac| now_s.saturating_sub(ac.last_seen) < AIRCRAFT_TTL);
     let ac = map.entry(icao.clone()).or_insert_with(|| Aircraft {
         icao: icao.clone(),
         country: icao_country(icao_u32),
@@ -434,17 +450,17 @@ fn apply_adsb_frame(line: &str, map: &mut HashMap<String, Aircraft>) -> Option<S
         let mut pos = None;
         if let (Some((le, loe, te)), Some((lo, loo, to))) = (ac.cpr_e, ac.cpr_o) {
             let dt = if te > to { te - to } else { to - te };
-            if dt <= Duration::from_secs(12) {
+            if dt <= Duration::from_secs(10) {
                 pos = decode_cpr_global(le, loe, lo, loo, odd);
             }
         }
         if pos.is_none() {
-            pos = decode_cpr_local(lat_cpr, lon_cpr, odd, DEFAULT_REF_LAT, DEFAULT_REF_LON);
+            pos = site.and_then(|r| decode_cpr_local(lat_cpr, lon_cpr, odd, r));
         }
         if let Some((lat, lon)) = pos {
             ac.lat = Some(lat);
             ac.lon = Some(lon);
-            ac.dist_km = Some(haversine_km(DEFAULT_REF_LAT, DEFAULT_REF_LON, lat, lon) as f32);
+            ac.dist_km = site.map(|r| r.distance(lat, lon) as f32);
         }
     } else if tc == 19 {
         let st = me[0] & 0x07;
@@ -472,6 +488,7 @@ fn apply_adsb_frame(line: &str, map: &mut HashMap<String, Aircraft>) -> Option<S
 }
 
 fn run_adsb_worker(
+    site: Option<Receiver>,
     data_dir: &Path,
     stop: Arc<AtomicBool>,
     child_pid: Arc<Mutex<Option<u32>>>,
@@ -516,7 +533,7 @@ fn run_adsb_worker(
         match reader.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {
-                if let Some(icao) = apply_adsb_frame(&line, &mut map) {
+                if let Some(icao) = apply_adsb_frame(&line, &mut map, site) {
                     frames_rx = frames_rx.saturating_add(1);
                     if let Some(ac) = map.get(&icao) {
                         if ac.msgs == 1 || ac.msgs == 5 || ac.msgs % 30 == 0 {
@@ -542,8 +559,8 @@ fn run_adsb_worker(
                     if let Ok(mut g) = shared.lock() {
                         g.seq += 1;
                         g.frames_rx = frames_rx;
-                        g.status = format!("ADS-B 1090 · {} planes · {}f", list.len(), frames_rx);
                         g.aircraft = list;
+                        g.update_adsb_status();
                     }
                 }
             }
@@ -808,7 +825,7 @@ fn bits_str6(bytes: &[u8], start: usize, len: usize) -> String {
     s.trim().to_string()
 }
 
-pub fn apply_ais_payload(payload: &[u8], ch: char, rssi: f32, map: &mut HashMap<String, Vessel>) -> Option<String> {
+pub fn apply_ais_payload(payload: &[u8], ch: char, rssi: f32, map: &mut HashMap<String, Vessel>, site: Option<Receiver>) -> Option<String> {
     if payload.len() < 16 {
         return None;
     }
@@ -857,7 +874,7 @@ pub fn apply_ais_payload(payload: &[u8], ch: char, rssi: f32, map: &mut HashMap<
         if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) && (lat.abs() > 0.01 || lon.abs() > 0.01) {
             v.lat = Some(lat);
             v.lon = Some(lon);
-            v.dist_km = Some(haversine_km(DEFAULT_REF_LAT, DEFAULT_REF_LON, lat, lon) as f32);
+            v.dist_km = site.map(|r| r.distance(lat, lon) as f32);
         }
     } else if msg_type == 5 && nbits >= 424 {
         let name = bits_str6(payload, 112, 120);
@@ -892,7 +909,7 @@ pub fn apply_ais_payload(payload: &[u8], ch: char, rssi: f32, map: &mut HashMap<
         if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) && (lat.abs() > 0.01 || lon.abs() > 0.01) {
             v.lat = Some(lat);
             v.lon = Some(lon);
-            v.dist_km = Some(haversine_km(DEFAULT_REF_LAT, DEFAULT_REF_LON, lat, lon) as f32);
+            v.dist_km = site.map(|r| r.distance(lat, lon) as f32);
         }
     } else if msg_type == 24 && nbits >= 160 && bits_uint(payload, 38, 2) == 0 {
         let name = bits_str6(payload, 40, 120);
@@ -1041,6 +1058,7 @@ fn spawn_ais_rtltcp() -> std::io::Result<(Child, TcpStream)> {
 }
 
 fn run_ais_worker(
+    site: Option<Receiver>,
     data_dir: &Path,
     stop: Arc<AtomicBool>,
     child_pid: Arc<Mutex<Option<u32>>>,
@@ -1155,7 +1173,7 @@ fn run_ais_worker(
             }
             let rssi = 10.0 * pwr.max(1e-12).log10() - 35.0;
             for pl in extract_hdlc_ais(&fm_buf) {
-                if let Some(mmsi) = apply_ais_payload(&pl, ch, rssi, &mut map) {
+                if let Some(mmsi) = apply_ais_payload(&pl, ch, rssi, &mut map, site) {
                     frames_rx = frames_rx.saturating_add(1);
                     if let Some(v) = map.get(&mmsi) {
                         let j = format!(
@@ -1284,17 +1302,88 @@ mod tests {
     #[test]
     fn adsb_real_vectors() {
         let mut map = HashMap::new();
-        assert!(apply_adsb_frame("*8D4840D6202CC371C32CE0576098;", &mut map).is_some());
+        assert!(apply_adsb_frame("*8D4840D6202CC371C32CE0576098;", &mut map, None).is_some());
         let ac = map.get("4840D6").unwrap();
         assert_eq!(ac.callsign, "KLM1023");
         assert_eq!(ac.country, "NL");
 
-        assert!(apply_adsb_frame("*8D40621D58C382D690C8AC2863A7;", &mut map).is_some());
-        assert!(apply_adsb_frame("*8D40621D58C386435CC412692AD6;", &mut map).is_some());
+        assert!(apply_adsb_frame("*8D40621D58C382D690C8AC2863A7;", &mut map, None).is_some());
+        assert!(map["40621D"].lat.is_none());
+        assert!(apply_adsb_frame("*8D40621D58C386435CC412692AD6;", &mut map, None).is_some());
         let p = map.get("40621D").unwrap();
         assert_eq!(p.alt_ft, Some(38000));
+        assert_eq!(p.dist_km, None);
         assert!((p.lat.unwrap() - 52.2572).abs() < 0.02);
         assert!((p.lon.unwrap() - 3.9194).abs() < 0.02);
+    }
+
+    const POSITION: &str = "8D78060C589BC7F06B6194BB9E85";
+
+    #[test]
+    fn single_frame_uses_configured_receiver_only() {
+        let mut map = HashMap::new();
+        let key = apply_adsb_frame(POSITION, &mut map, None).unwrap();
+        assert_eq!(map[&key].country, "CN");
+        assert!(map[&key].lat.is_none() && map[&key].dist_km.is_none());
+        let site = Receiver::parse("30.27,120.15");
+        apply_adsb_frame(POSITION, &mut map, site).unwrap();
+        let ac = &map[&key];
+        assert!((ac.lat.unwrap() - 30.4156).abs() < 0.001);
+        assert!((ac.lon.unwrap() - 120.1722).abs() < 0.001);
+        assert!((ac.dist_km.unwrap() - 16.33).abs() < 0.1);
+        assert_eq!(icao_country(0x123456), "??");
+    }
+
+    #[test]
+    fn stale_pair_does_not_produce_position() {
+        let mut map = HashMap::new();
+        let key = apply_adsb_frame("8D40621D58C382D690C8AC2863A7", &mut map, None).unwrap();
+        map.get_mut(&key).unwrap().cpr_e.as_mut().unwrap().2 -= Duration::from_secs(11);
+        apply_adsb_frame("8D40621D58C386435CC412692AD6", &mut map, None).unwrap();
+        assert!(map[&key].lat.is_none());
+    }
+
+    #[test]
+    fn expire_during_radio_silence_and_reset_on_return() {
+        let mut map = HashMap::new();
+        let key = apply_adsb_frame(POSITION, &mut map, None).unwrap();
+        let mut snap = ReconSnapshot::initial(ReconMode::Adsb1090, 433_920_000);
+        snap.running = true;
+        snap.aircraft.push(map[&key].clone());
+        let seen = map[&key].last_seen;
+        snap.expire_aircraft(seen + 59);
+        assert_eq!(snap.aircraft.len(), 1);
+        snap.expire_aircraft(seen + 60);
+        assert!(snap.aircraft.is_empty() && snap.status.contains("0 planes"));
+        assert_eq!(snap.seq, 1);
+        map.get_mut(&key).unwrap().last_seen -= 60;
+        apply_adsb_frame(POSITION, &mut map, None).unwrap();
+        assert_eq!(map[&key].msgs, 1);
+    }
+
+    #[test]
+    fn ais_position_independent_of_receiver() {
+        let mut payload = [0u8; 21];
+        for (start, len, value) in [(0, 6, 1u32), (8, 30, 412123456),
+            (61, 28, 120 * 600000), (89, 27, 30 * 600000)] {
+            for bit in 0..len {
+                let offset = start + bit;
+                payload[offset / 8] |= (((value >> (len - 1 - bit)) & 1) as u8) << (7 - offset % 8);
+            }
+        }
+        let mut map = HashMap::new();
+        let key = apply_ais_payload(&payload, 'A', -40.0, &mut map, None).unwrap();
+        let ship = &map[&key];
+        assert_eq!(ship.country, "CN");
+        assert_eq!((ship.lat, ship.lon, ship.dist_km), (Some(30.0), Some(120.0), None));
+        let site = Receiver::parse("30.1,120");
+        apply_ais_payload(&payload, 'A', -40.0, &mut map, site).unwrap();
+        assert!((map[&key].dist_km.unwrap() - 11.12).abs() < 0.01);
+    }
+
+    #[test]
+    fn malformed_hex_rejected_before_byte_slicing() {
+        assert!(parse_hex_14(&format!("Aé{}", "0".repeat(25))).is_none());
     }
 
     #[test]
