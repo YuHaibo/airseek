@@ -1,5 +1,7 @@
 # AirSeek
 
+[中文使用说明](README.zh-CN.md)
+
 **All-band self-learning SDR scanner for the M5Stack Cardputer Zero (Gh0st OS & stock firmware).**
 
 Built in pure Rust on Gh0st OS SDK v1 (`gh0st-app`), designed for low CPU/RAM usage and battery-friendly portable scanning with an RTL-SDR USB dongle (e.g. RTL-SDR Blog V3/V4).
