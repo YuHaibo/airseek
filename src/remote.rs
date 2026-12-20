@@ -52,6 +52,7 @@ struct Stream {
 }
 #[derive(Default)]
 struct Audio {
+    volume: std::sync::atomic::AtomicU8,
     active: AtomicBool,
     stream: Mutex<Option<Stream>>,
 }
@@ -59,6 +60,12 @@ struct Audio {
 pub struct Route(Arc<Audio>);
 
 impl Route {
+    pub fn volume(&self) -> u8 {
+        self.0.volume.load(Ordering::Relaxed)
+    }
+    pub fn set_volume(&self, n: u8) {
+        self.0.volume.store(n.min(100), Ordering::Relaxed);
+    }
     // One atomic load when unused. The existing paplay process stays warm.
     pub fn send(&self, freq: u32, samples: &[i16]) -> bool {
         if !self.0.active.load(Ordering::Acquire) {

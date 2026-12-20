@@ -41,6 +41,7 @@ impl AudioSink {
         let mut child = Command::new("paplay")
             .args([
                 "--raw",
+                "--volume=65536",
                 "--format=s16le",
                 &format!("--rate={AUDIO_RATE}"),
                 "--channels=1",

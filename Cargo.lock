@@ -29,6 +29,7 @@ name = "airseek"
 version = "0.5.0"
 dependencies = [
  "gh0st-app",
+ "gh0st-core",
  "httparse",
  "serde",
  "serde_json",

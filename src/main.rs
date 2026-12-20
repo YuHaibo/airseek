@@ -17,6 +17,7 @@ mod receiver;
 mod recon;
 mod remote;
 mod sdr;
+mod volume;
 
 use bandplan::{BANDS, Modulation, band_index_by_id, format_freq_mhz, format_step};
 use engine::{
@@ -103,6 +104,10 @@ const CMD_OPEN_RECON: u32 = 28;
 const CMD_WEB: u32 = 29;
 const CMD_WEB_OFF: u32 = 30;
 const CMD_LOCAL: u32 = 31;
+const CMD_MASTER: u32 = 32;
+const CMD_VOLUME: u32 = 33;
+const CMD_MUTE: u32 = 34;
+const KEY_VOLUME: &str = "airseek.volume";
 
 // ReconPage command IDs.
 const REC_MODE: u32 = 301;
@@ -158,6 +163,7 @@ enum PendingAction {
 struct AirSeekPage {
     sim_mode: bool,
     radio: sdr::UsbRadio,
+    mixer: volume::Mixer,
     route: remote::Route,
     web: Option<remote::Remote>,
     recon: Option<ReconPage>,
@@ -227,6 +233,7 @@ impl AirSeekPage {
         Self {
             sim_mode,
             radio: sdr::UsbRadio::default(),
+            mixer: volume::Mixer::default(),
             route: remote::Route::default(),
             web: None,
             recon: None,
@@ -390,6 +397,7 @@ impl AirSeekPage {
 
     fn save_settings(&self, cx: &mut Cx) {
         let s = cx.settings();
+        s.set_int(KEY_VOLUME, self.route.volume() as i64);
         s.set_str(KEY_BAND_ID, BANDS[self.band_idx].id);
         s.set_str(KEY_FREQ, &self.freq_hz.to_string());
         s.set_str(KEY_STEP, &self.step_idx.to_string());
@@ -575,6 +583,11 @@ impl Page for AirSeekPage {
     }
 
     fn commands(&self, c: &mut Commands) {
+        c.group("Audio");
+        c.add(Command::choice(CMD_MASTER, "System Volume", self.mixer.label()));
+        c.add(Command::choice(CMD_VOLUME, "AirSeek Volume", format!("{}%", self.route.volume())));
+        c.add(Command::toggle(CMD_MUTE, "System Mute", self.mixer.muted));
+        c.add(Command::action(CMD_LOCAL, if self.route.playing() { "Output: Web (return)" } else { "Output: Device" }).keys("j"));
         c.group("Wi-Fi");
         c.add(
             Command::action(
@@ -589,7 +602,7 @@ impl Page for AirSeekPage {
             .opens(),
         );
         if self.web.is_some() {
-            c.add(Command::action(CMD_LOCAL, "Audio to device").keys("j"));
+
             c.add(Command::action(CMD_WEB_OFF, "Turn off remote").keys("u"));
         }
         if let Some(rec) = &self.recon {
@@ -681,6 +694,8 @@ impl Page for AirSeekPage {
 
     fn start(&mut self, cx: &mut Cx) {
         let s = cx.settings();
+        self.route.set_volume(s.get_int(KEY_VOLUME).unwrap_or(75).clamp(0, 100) as u8);
+        self.mixer.foreground(true);
         if let Some(bid) = s.get_str(KEY_BAND_ID) {
             self.band_idx = band_index_by_id(bid);
         }
@@ -782,6 +797,7 @@ impl Page for AirSeekPage {
 
     fn front(&mut self, in_front: bool, cx: &mut Cx) {
         self.in_front = in_front;
+        self.mixer.foreground(in_front);
         if in_front {
             cx.keep_awake(self.keep_awake);
             if let Some(rec) = &mut self.recon {
@@ -820,11 +836,28 @@ impl Page for AirSeekPage {
         } else if self.sync_telemetry() {
             cx.redraw();
         }
+        if self.in_front && self.mixer.poll() {
+            cx.toast(&format!("System {}", self.mixer.label()));
+        }
         self.poll_web(cx);
     }
 
     fn command(&mut self, id: u32, step: Step, cx: &mut Cx) {
         match id {
+            CMD_VOLUME | CMD_MASTER => {
+                let d = if matches!(step, Step::Prev) { -5 } else { 5 };
+                if id == CMD_VOLUME {
+                    self.route.set_volume((i16::from(self.route.volume()) + d).clamp(0, 100) as u8);
+                    self.save_settings(cx);
+                } else {
+                    self.mixer.step(d);
+                }
+                cx.redraw();
+            }
+            CMD_MUTE => {
+                self.mixer.mute(!self.mixer.muted);
+                cx.redraw();
+            }
             CMD_WEB => self.show_web(cx),
             CMD_LOCAL => {
                 self.route.local();
@@ -1009,6 +1042,9 @@ impl Page for AirSeekPage {
     }
 
     fn key(&mut self, key: Key, cx: &mut Cx) {
+        if let Key::Other(code) = key && self.mixer.needs_page_keys() {
+            self.mixer.key(code);
+        }
         if let Some(rec) = &mut self.recon {
             return rec.key(key, cx);
         }

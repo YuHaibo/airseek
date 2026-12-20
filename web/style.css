@@ -1756,3 +1756,20 @@ body {
   background: var(--wash);
   color: var(--secondary);
 }
+
+#air-ui .row.volumeRow {
+  display: grid;
+  grid-template-columns: minmax(78px, auto) minmax(64px, 1fr) 44px;
+  gap: 10px;
+  align-items: center;
+  min-height: 52px;
+}
+#air-ui .volumeRow input.range {
+  width: 100%;
+  min-width: 0;
+}
+#air-ui .volumeRow output {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--secondary);
+}

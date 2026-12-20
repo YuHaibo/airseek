@@ -15,6 +15,13 @@ Built in pure Rust on Gh0st OS SDK v1 (`gh0st-app`), designed for low CPU/RAM us
 
 The service is off by default and binds the private IPv4 address of wlan0 on port 8765. HTTP traffic is unencrypted. Use a trusted private network and keep this port off the public internet. The app must remain in the foreground.
 
+## Volume controls
+
+- On the device, open `8` → **Audio** and use Left / Right. `Fn + S` and `Fn + D` decrease and increase system volume by five percentage points. `Fn + A` toggles system mute.
+- **AirSeek Volume** controls local playback only. It starts at 75% and persists on the device, including 0%. Adjusting volume leaves the tuner running.
+- Open **Settings → Audio** or tap the output bar in the browser. System volume, mute and AirSeek volume are shared with the device. **Web Volume** is independent and saved in this browser, initially 75%.
+- Returning audio to the device restores its own levels. For silence, check the output destination, mute, both device levels and squelch.
+
 ## Features
 
 - **9 Bands (AM / NFM / WFM):**
@@ -109,7 +116,7 @@ cargo build --release --locked --target aarch64-unknown-linux-musl
 ```
 
 Copy the resulting ARM64 package to the Cardputer Zero. Exit AirSeek and run
-`sudo apt install ./airseek_0.5.0+local4_arm64.deb` on the device. The package
+`sudo apt install ./airseek_0.5.0+local5_arm64.deb` on the device. The package
 embeds the web assets in AirSeek and installs both guides in `/usr/share/doc/airseek/`.
 
 ## License

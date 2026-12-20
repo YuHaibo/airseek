@@ -113,6 +113,13 @@ impl AirSeekPage {
     fn web_action(&mut self, cx: &mut Cx, a: &str, v: &Value) -> Outcome {
         let flag = || v.as_bool().ok_or("invalid");
         match a {
+            "appVolume" => self.route.set_volume(index(v, 101)? as u8),
+            "systemVolume" => {
+                if !self.mixer.volume(index(v, 101)? as u8) { return Err("mixer"); }
+            }
+            "systemMute" => {
+                if !self.mixer.mute(flag()?) { return Err("mixer"); }
+            }
             "site" => {
                 let loc = Receiver::parse(v.as_str().ok_or("invalid")?).ok_or("invalid")?;
                 if self.site != Some(loc) {
@@ -340,6 +347,7 @@ impl AirSeekPage {
         let t = &self.tel;
         let page = v["page"].as_u64().unwrap_or(0);
         let mut data = json!({
+            "appVolume":self.route.volume(),"systemVolume":self.mixer.level,"systemMute":self.mixer.muted,
             "task":self.task(),"band":self.band_idx,"hz":self.freq_hz,"step":self.step_idx,
             "mod":self.modulation as usize,"sql":self.squelch_db,"gain":self.gain_idx,
             "hang":self.hang_idx,"voice":self.voice_filter,"auto":self.auto_skip_const,

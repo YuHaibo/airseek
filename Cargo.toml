@@ -10,6 +10,7 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 httparse = "1"
 gh0st-app = { git = "https://github.com/therezor/CardPuterZeroOS", branch = "sdk-v1" }
+gh0st-core = { git = "https://github.com/therezor/CardPuterZeroOS", branch = "sdk-v1" }
 
 [profile.release]
 opt-level = "s"

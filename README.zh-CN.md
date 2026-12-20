@@ -1,6 +1,6 @@
 # AirSeek 中文使用说明
 
-[English README](README.md) · 适用于 Cardputer Zero 上的 AirSeek `0.5.0+local4`
+[English README](README.md) · 适用于 Cardputer Zero 上的 AirSeek `0.5.0+local5`
 
 接好天线和 RTL-SDR，在启动器里打开 **AirSeek**。按 `8` 打开菜单，在 **System → Source** 确认选中 **USB RTL-SDR**。`Demo Sim` 使用模拟数据，适合熟悉界面。
 
@@ -14,6 +14,13 @@
 6. 按 **U** 关闭远程服务。应用退出、进入后台、Wi-Fi 地址失效或无人访问约 5 分钟也会关闭服务。配对会话连续 90 秒无请求后失效，重新打开页面需要新配对码。
 
 **网络范围**　默认关闭。服务只监听 wlan0 的私有 IPv4 地址，端口为 8765。使用明文 HTTP，配对不加密流量。仅在可信的隔离局域网使用，不要做公网端口映射。浏览器页面资源随应用打包，独立运行无需联网下载。
+
+## 音量控制
+
+- 在设备按 `8` → **Audio**，用左右键调整。系统音量影响整台设备，`Fn + S` / `Fn + D` 每次减小 / 增大 5 个百分点，`Fn + A` 切换系统静音。
+- **AirSeek Volume** 只影响本机播放，首次使用为 75%。设备记住调整值，包括 0%。调节音量不会重新连接 SDR。
+- 网页「设置 → 音频」或底部输出栏可调系统音量、系统静音和 AirSeek 音量，设备与网页同步。「网页音量」只影响此浏览器，默认 75%，独立保存。
+- 回到设备后沿用设备的音量设置。如果没声音，请检查输出位置、系统静音、两级设备音量和静噪门限。
 
 ## 快速上手
 
@@ -141,4 +148,4 @@
 
 ## 安装与升级
 
-把 `airseek_0.5.0+local4_arm64.deb` 复制到 Cardputer Zero，退出 AirSeek，在设备上的包所在目录运行 `sudo apt install ./airseek_0.5.0+local4_arm64.deb`。重新打开 AirSeek，按 `I` 获取新配对码并刷新原网页。中英文说明安装在 `/usr/share/doc/airseek/`，网页资源已内置。
+把 `airseek_0.5.0+local5_arm64.deb` 复制到 Cardputer Zero，退出 AirSeek，在设备上的包所在目录运行 `sudo apt install ./airseek_0.5.0+local5_arm64.deb`。重新打开 AirSeek，按 `I` 获取新配对码并刷新原网页。中英文说明安装在 `/usr/share/doc/airseek/`，网页资源已内置。

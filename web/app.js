@@ -108,7 +108,10 @@
     rows: [],
     sweep: -1,
     targets: [],
-    volume: 72,
+    volume: Math.max(0, Math.min(100, Number(localStorage.getItem('airseek.volume') ?? 75))),
+    appVolume: 75,
+    systemVolume: null,
+    systemMute: false,
     route: 'device',
     only: false,
   };
@@ -700,9 +703,29 @@
         sw('auto', tr('自动跳过持续载波', 'Skip Constant Carriers')),
     );
   }
+  function browserVolume(n) {
+    s.volume = Math.min(100, Math.max(0, n));
+    localStorage.setItem('airseek.volume', String(s.volume));
+    if (stream) stream.gain.gain.setTargetAtTime(s.volume / 100, stream.ctx.currentTime, 0.015);
+  }
+  function audioLevels() {
+    const level = (key, label) => {
+      const n = s[key];
+      if (n == null) return row(label, tr('不可用', 'Unavailable'));
+      return `<label class="row volumeRow"><span>${label}</span><input class="range" type="range" aria-label="${label}" min="0" max="100" data-key="${key}" style="--n:${n}%" value="${n}"><output>${n}%</output></label>`;
+    };
+    return group(
+      level('systemVolume', tr('系统音量', 'System Volume')) +
+      (s.systemVolume == null ? '' : sw('systemMute', tr('系统静音', 'System Mute'))) +
+      level('appVolume', tr('AirSeek 音量', 'AirSeek Volume')) +
+      level('volume', tr('网页音量', 'Web Volume'))
+    );
+  }
   function settings() {
     return (
       '<div class="pad"><h3>' +
+      tr('音频', 'Audio') +
+      '</h3>' + audioLevels() + '<h3>' +
       tr('接收参数', 'Receiver') +
       '</h3>' +
       radioSettings() +
@@ -832,19 +855,7 @@
                     ),
               ),
           ) +
-          (s.route === 'web'
-            ? group(
-                row(
-                  tr('网页音量', 'Web Volume'),
-                  '<div class="line">' +
-                    ib('volDown', 'minus', tr('减小音量', 'Lower Volume')) +
-                    s.volume +
-                    '%' +
-                    ib('volUp', 'add', tr('增大音量', 'Raise Volume')) +
-                    '</div>',
-                ),
-              )
-            : '') +
+          audioLevels() +
           sub(
             tr(
               '关页或失联后，声音自动回到设备。',
@@ -1113,6 +1124,16 @@
         dismiss();
       }
     }
+    if (sheet === 'audio' && !changed && !pressing) {
+      for (const x of dialog.querySelectorAll('.volumeRow input')) {
+        const n = s[x.dataset.key];
+        x.value = n;
+        x.style.setProperty('--n', n + '%');
+        x.nextElementSibling.textContent = n + '%';
+      }
+      const mute = dialog.querySelector('[data-key="systemMute"]');
+      if (mute) mute.checked = s.systemMute;
+    }
     if (!sheet || changed) render();
     else route();
   }
@@ -1155,6 +1176,7 @@
           const reason = (await r.json()).error;
           const msg =
             {
+              mixer: tr('无法调整系统音量', 'Cannot adjust system volume'),
               busy: tr('请先关闭设备子页面', 'Close the device menu first'),
               resume: tr('请先返回收听', 'Resume radio first'),
               stale: tr('设备状态已更新，请重试', 'Device state changed. Try again.'),
@@ -1386,12 +1408,6 @@
         dismiss();
         listenHere();
         return;
-      case 'volUp':
-      case 'volDown':
-        s.volume = Math.min(100, Math.max(0, s.volume + (a === 'volUp' ? 5 : -5)));
-        if (stream) stream.gain.gain.value = s.volume / 100;
-        render();
-        return;
       case 'logout':
         post('/logout', {}).catch(() => {});
         logOut();
@@ -1540,6 +1556,11 @@
   root.addEventListener('input', (e) => {
     let x = e.target,
       k = x.dataset.key;
+    if (x.closest('.volumeRow')) {
+      x.style.setProperty('--n', x.value + '%');
+      x.nextElementSibling.textContent = x.value + '%';
+      if (k === 'volume') browserVolume(+x.value);
+    }
     if (k === 'sql') {
       s.sql = +x.value;
       x.style.setProperty('--n', ((s.sql - 2) / 34) * 100 + '%');
@@ -1558,6 +1579,11 @@
       k = x.dataset.key;
     if (k) {
       rendered.delete('body');
+      if (k === 'volume') {
+        browserVolume(+x.value);
+        render();
+        return;
+      }
       send(k, x.type === 'checkbox' ? x.checked : +x.value);
     }
   });

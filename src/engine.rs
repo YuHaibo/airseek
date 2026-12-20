@@ -792,6 +792,7 @@ fn worker_main(
     let fft = FftPlan::new();
     let mut demod = RadioDemodulator::new(st.modulation);
     let mut sdr: Option<Box<dyn SdrStream>> = None;
+    let mut local_gain = 0.0;
     let mut audio = AudioSink::open(st.audio_enabled);
     let mut iq_buf = vec![0u8; 32_768];
     let mut pcm_buf = Vec::with_capacity(512);
@@ -1025,6 +1026,7 @@ fn worker_main(
 
         // Keep local playback until the browser confirms that it is playing.
         if !route.send(st.freq_hz, &pcm_buf) {
+            crate::volume::scale(&mut pcm_buf, &mut local_gain, route.volume());
             audio.write_pcm(&pcm_buf);
         }
 
